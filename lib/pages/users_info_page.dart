@@ -8,11 +8,14 @@ import 'package:intl/intl.dart';
 import 'package:item_rdc_admin/theme_manager.dart';
 import 'package:item_rdc_admin/widgets/app_ui.dart';
 import 'package:item_rdc_admin/pages/notifications_page.dart';
+import 'package:item_rdc_admin/widgets/subscription_sheet.dart';
 
-enum _UserFilter { all, premium, free }
+enum _UserFilter { all, premium, free, online }
 
 class UsersInfoPage extends StatefulWidget {
-  const UsersInfoPage({super.key});
+  /// Ouvre directement le filtre « Online » (rubrique Online du menu).
+  final bool initialOnline;
+  const UsersInfoPage({super.key, this.initialOnline = false});
 
   @override
   State<UsersInfoPage> createState() => _UsersInfoPageState();
@@ -22,7 +25,11 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
   TextEditingController searchController = TextEditingController();
   String searchQuery = "";
   bool isSearching = false;
-  _UserFilter _filter = _UserFilter.all;
+  late _UserFilter _filter = widget.initialOnline ? _UserFilter.online : _UserFilter.all;
+
+  /// Présence publique (collection `presence`) : état en ligne de chaque compte.
+  Map<String, Map<String, dynamic>> _presence = {};
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _presenceSub;
 
   final Stream<QuerySnapshot<Map<String, dynamic>>> _stream =
       FirebaseFirestore.instance.collection('users').snapshots();
@@ -31,8 +38,8 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
 
   /// Sans signal depuis ce délai, l'utilisateur est considéré hors ligne
   /// (appli fermée de force, coupure réseau...). L'appli utilisateur envoie
-  /// un signal toutes les 45 s.
-  static const Duration _onlineTimeout = Duration(minutes: 2);
+  /// un signal toutes les 90 s.
+  static const Duration _onlineTimeout = Duration(minutes: 3);
 
   /// Re-évalue régulièrement l'état « en ligne » même sans nouvel événement Firestore.
   Timer? _tick;
@@ -44,24 +51,43 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
     _tick = Timer.periodic(const Duration(seconds: 20), (_) {
       if (mounted) setState(() {});
     });
+    _presenceSub = FirebaseFirestore.instance.collection('presence').snapshots().listen(
+      (s) {
+        _presence = {for (final d in s.docs) d.id: d.data()};
+        if (mounted) setState(() {});
+      },
+      onError: (_) {},
+    );
   }
 
   @override
   void dispose() {
     _tick?.cancel();
+    _presenceSub?.cancel();
     searchController.dispose();
     super.dispose();
   }
 
-  bool isUserOnline(Map<String, dynamic> data) {
-    if (data['isOnline'] != true) return false;
-    final seen = data['lastSeen'];
+  /// Signal le plus récent entre le profil (anciennes versions) et la présence.
+  Map<String, dynamic> _signal(String id, Map<String, dynamic> data) {
+    final p = _presence[id];
+    if (p == null) return data;
+    final a = data['lastSeen'];
+    final b = p['lastSeen'];
+    if (b is Timestamp && (a is! Timestamp || b.compareTo(a) >= 0)) return p;
+    return data;
+  }
+
+  bool isUserOnline(String id, Map<String, dynamic> data) {
+    final s = _signal(id, data);
+    if (s['isOnline'] != true && s['online'] != true) return false;
+    final seen = s['lastSeen'];
     if (seen is! Timestamp) return false;
     return DateTime.now().difference(seen.toDate()) < _onlineTimeout;
   }
 
-  String lastSeenText(Map<String, dynamic> data) {
-    final seen = data['lastSeen'];
+  String lastSeenText(String id, Map<String, dynamic> data) {
+    final seen = _signal(id, data)['lastSeen'];
     if (seen is! Timestamp) return "Never";
     final d = DateTime.now().difference(seen.toDate());
     if (d.inMinutes < 1) return "just now";
@@ -223,7 +249,7 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
 
           final all = snapshot.data!.docs;
           final premiumCount = all.where((d) => isUserPremium(d.data())).length;
-          final onlineCount = all.where((d) => isUserOnline(d.data())).length;
+          final onlineCount = all.where((d) => isUserOnline(d.id, d.data())).length;
 
           final docs = all.where((doc) {
             final data = doc.data();
@@ -236,7 +262,8 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
             final premium = isUserPremium(data);
             final matchesFilter = _filter == _UserFilter.all ||
                 (_filter == _UserFilter.premium && premium) ||
-                (_filter == _UserFilter.free && !premium);
+                (_filter == _UserFilter.free && !premium) ||
+                (_filter == _UserFilter.online && isUserOnline(doc.id, data));
             return matches && matchesFilter;
           }).toList();
 
@@ -264,7 +291,9 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
                                 ? "All"
                                 : f == _UserFilter.premium
                                 ? "Premium"
-                                : "Free",
+                                : f == _UserFilter.free
+                                ? "Free"
+                                : "Online ($onlineCount)",
                           ),
                           selected: _filter == f,
                           showCheckmark: false,
@@ -308,7 +337,7 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
     final profileImage = (data['profileImage'] ?? "").toString();
     final fullName = "$first $last".trim().isEmpty ? "Unnamed user" : "$first $last".trim();
     final premiumUser = isUserPremium(data);
-    final online = isUserOnline(data);
+    final online = isUserOnline(docId, data);
     final photo = _photoOf(docId, profileImage);
     const green = Color(0xFF2E9E5B);
     const red = Color(0xFFD32F2F);
@@ -396,7 +425,7 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
                       _infoRow(
                         Icons.circle,
                         "Status",
-                        online ? "Online now" : "Offline · last seen ${lastSeenText(data)}",
+                        online ? "Online now" : "Offline · last seen ${lastSeenText(docId, data)}",
                       ),
                       _infoRow(Icons.mail_outline_rounded, "Email", email),
                       _infoRow(Icons.phone_outlined, "Mobile", phone),
@@ -404,6 +433,20 @@ class _UsersInfoPageState extends State<UsersInfoPage> {
                       _infoRow(Icons.event_rounded, "Premium expiry", formatDate(data['premiumExpiryTime'])),
                       _infoRow(Icons.person_add_alt_1_rounded, "Account created", formatDate(data['createdAt'])),
                       const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.tonalIcon(
+                          onPressed: () => showSubscriptionSheet(
+                            context,
+                            uid: docId,
+                            name: fullName,
+                            current: data['premiumExpiryTime'],
+                          ),
+                          icon: const Icon(Icons.workspace_premium_rounded, size: 18),
+                          label: const Text("Subscription"),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
                       SizedBox(
                         width: double.infinity,
                         child: OutlinedButton.icon(

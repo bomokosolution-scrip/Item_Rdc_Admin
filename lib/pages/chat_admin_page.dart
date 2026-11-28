@@ -2,6 +2,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:item_rdc_admin/theme_manager.dart';
+import 'package:item_rdc_admin/util/supabase_admin.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:item_rdc_admin/widgets/app_ui.dart';
 
 typedef _Doc = QueryDocumentSnapshot<Map<String, dynamic>>;
@@ -13,21 +15,30 @@ class ChatAdminPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
-      length: 4,
+      length: 5,
       child: Scaffold(
         appBar: AppBar(
           title: const Text("Chat"),
+          actions: [
+            IconButton(
+              tooltip: "Storage (Supabase key)",
+              icon: const Icon(Icons.cloud_rounded),
+              onPressed: () => _storageDialog(context),
+            ),
+          ],
           bottom: const TabBar(
+            isScrollable: true,
             tabs: [
               Tab(text: "Messages"),
               Tab(text: "Help"),
+              Tab(text: "Private"),
               Tab(text: "Reports"),
               Tab(text: "Suspended"),
             ],
           ),
         ),
         body: const TabBarView(
-          children: [_MessagesTab(), _HelpTab(), _ReportsTab(), _BansTab()],
+          children: [_MessagesTab(), _HelpTab(), _DmTab(), _ReportsTab(), _BansTab()],
         ),
       ),
     );
@@ -50,6 +61,68 @@ class _Mod {
   }
 
   static Future<void> deleteMessage(String id) => messages.doc(id).delete();
+
+  /// Supprime une demande d'entraide, ses réponses ET leurs images (Supabase).
+  static Future<int> deleteHelpPost(DocumentReference<Map<String, dynamic>> post) async {
+    final urls = <String>[];
+    final snap = await post.get();
+    final img = '${snap.data()?['imageUrl'] ?? ''}';
+    if (img.isNotEmpty) urls.add(img);
+    final replies = await post.collection('replies').limit(400).get();
+    final batch = db.batch();
+    for (final r in replies.docs) {
+      final u = '${r.data()['imageUrl'] ?? ''}';
+      if (u.isNotEmpty) urls.add(u);
+      batch.delete(r.reference);
+    }
+    batch.delete(post);
+    await batch.commit();
+    return SupabaseAdmin.deleteAll(urls);
+  }
+
+  /// Supprime une réponse d'entraide (image comprise) et décrémente le compteur.
+  static Future<int> deleteHelpReply(
+    DocumentReference<Map<String, dynamic>> post,
+    String replyId,
+  ) async {
+    final ref = post.collection('replies').doc(replyId);
+    final snap = await ref.get();
+    final u = '${snap.data()?['imageUrl'] ?? ''}';
+    await ref.delete();
+    try {
+      await post.update({'repliesCount': FieldValue.increment(-1)});
+    } catch (_) {}
+    return u.isEmpty ? 0 : (await SupabaseAdmin.deleteByUrl(u) ? 1 : 0);
+  }
+
+  /// Supprime un message privé et sa pièce jointe.
+  static Future<int> deleteDmMessage(String dmId, _Doc msg) async {
+    final u = '${msg.data()['fileUrl'] ?? ''}';
+    await msg.reference.delete();
+    return u.isEmpty ? 0 : (await SupabaseAdmin.deleteByUrl(u) ? 1 : 0);
+  }
+
+  /// Supprime toute une conversation privée et ses pièces jointes.
+  static Future<int> deleteDm(String dmId) async {
+    final ref = db.collection('chat_dms').doc(dmId);
+    var files = 0;
+    while (true) {
+      final snap = await ref.collection('messages').limit(200).get();
+      if (snap.docs.isEmpty) break;
+      final urls = <String>[
+        for (final m in snap.docs)
+          if ('${m.data()['fileUrl'] ?? ''}'.isNotEmpty) '${m.data()['fileUrl']}',
+      ];
+      final batch = db.batch();
+      for (final m in snap.docs) {
+        batch.delete(m.reference);
+      }
+      await batch.commit();
+      files += await SupabaseAdmin.deleteAll(urls);
+    }
+    await ref.delete();
+    return files;
+  }
 
   static Future<void> unban(String uid) => db.collection('chat_bans').doc(uid).delete();
 
@@ -125,6 +198,63 @@ class _Mod {
       if (context.mounted) snack(context, "Could not suspend: $e");
     }
   }
+}
+
+/// Saisie de la clé « secret » Supabase (stockée seulement sur cet appareil).
+Future<void> _storageDialog(BuildContext context) async {
+  final current = await SupabaseAdmin.key();
+  if (!context.mounted) return;
+  final c = TextEditingController(text: current);
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text("Supabase storage"),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            "To delete files from Supabase when you delete a message, request or publication, paste your SECRET key "
+            "(Project Settings > API Keys > secret). It stays on this phone only; never share it.",
+            style: TextStyle(fontSize: 13),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: c,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: "Secret key",
+              border: OutlineInputBorder(),
+            ),
+          ),
+          if (current.isNotEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text("A key is saved on this device.",
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+            ),
+        ],
+      ),
+      actions: [
+        if (current.isNotEmpty)
+          TextButton(
+            onPressed: () async {
+              await SupabaseAdmin.saveKey('');
+              if (ctx.mounted) Navigator.pop(ctx);
+            },
+            child: const Text("Remove key"),
+          ),
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("Cancel")),
+        FilledButton(
+          onPressed: () async {
+            await SupabaseAdmin.saveKey(c.text);
+            if (ctx.mounted) Navigator.pop(ctx);
+          },
+          child: const Text("Save"),
+        ),
+      ],
+    ),
+  );
 }
 
 String _kindLabel(String kind) {
@@ -279,6 +409,205 @@ class _MessagesTabState extends State<_MessagesTab> {
   }
 }
 
+// ----------------------------------------------------------------- Private
+/// Messages privés : l'administrateur peut les consulter et les supprimer
+/// (modération et libération de l'espace Supabase).
+class _DmTab extends StatelessWidget {
+  const _DmTab();
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: _Mod.db
+          .collection('chat_dms')
+          .orderBy('lastAt', descending: true)
+          .limit(50)
+          .snapshots(),
+      builder: (context, snap) {
+        if (snap.hasError) return Center(child: Text("Error: ${snap.error}"));
+        if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+        final docs = snap.data!.docs;
+        if (docs.isEmpty) {
+          return const EmptyState(
+            icon: Icons.mail_outline_rounded,
+            title: "No private conversations",
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.only(top: 8, bottom: 40),
+          children: [
+            for (final c in docs)
+              Builder(builder: (context) {
+                final d = c.data();
+                final names = (d['names'] as Map?) ?? const {};
+                final labels = (d['labels'] as Map?) ?? const {};
+                final members = ((d['members'] as List?) ?? const []).map((e) => '$e').toList();
+                final title = members
+                    .map((m) => '${names[m] ?? labels[m] ?? 'user'}')
+                    .join('  ↔  ');
+                return Card(
+                  margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  child: ListTile(
+                    leading: const Icon(Icons.forum_rounded),
+                    title: Text(title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w800)),
+                    subtitle: Text(
+                      '${d['lastMessage'] ?? ''}  ·  ${_when(d['lastAt'])}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => _DmViewerPage(dmId: c.id, title: title),
+                      ),
+                    ),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      tooltip: "Delete conversation",
+                      onPressed: () => _confirmDeleteDm(context, c.id),
+                    ),
+                  ),
+                );
+              }),
+          ],
+        );
+      },
+    );
+  }
+}
+
+Future<void> _confirmDeleteDm(BuildContext context, String dmId) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text("Delete this conversation?"),
+      content: const Text(
+        "All messages are deleted for both users. Attachments are also removed from Supabase if the secret key is saved.",
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text("Cancel")),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text("Delete")),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  try {
+    final n = await _Mod.deleteDm(dmId);
+    if (context.mounted) _Mod.snack(context, "Deleted · $n file(s) removed from storage");
+  } catch (e) {
+    if (context.mounted) _Mod.snack(context, "Could not delete: $e");
+  }
+}
+
+class _DmViewerPage extends StatelessWidget {
+  final String dmId;
+  final String title;
+  const _DmViewerPage({required this.dmId, required this.title});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: "Delete conversation",
+            icon: const Icon(Icons.delete_outline_rounded),
+            onPressed: () async {
+              await _confirmDeleteDm(context, dmId);
+              if (context.mounted) Navigator.pop(context);
+            },
+          ),
+        ],
+      ),
+      body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+        stream: _Mod.db
+            .collection('chat_dms')
+            .doc(dmId)
+            .collection('messages')
+            .orderBy('createdAt', descending: true)
+            .limit(100)
+            .snapshots(),
+        builder: (context, snap) {
+          if (snap.hasError) return Center(child: Text("Error: ${snap.error}"));
+          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          final docs = snap.data!.docs.reversed.toList();
+          if (docs.isEmpty) return const EmptyState(icon: Icons.chat_bubble_outline_rounded, title: "Empty");
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 40),
+            children: [
+              for (final m in docs)
+                Card(
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  child: ListTile(
+                    title: Text(
+                      '${m.data()['pseudo'] ?? ''}  ·  ${_when(m.data()['createdAt'])}',
+                      style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+                    ),
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if ('${m.data()['text'] ?? ''}'.isNotEmpty) Text('${m.data()['text']}'),
+                        if ('${m.data()['fileUrl'] ?? ''}'.isNotEmpty)
+                          InkWell(
+                            onTap: () => launchUrl(
+                              Uri.parse('${m.data()['fileUrl']}'),
+                              mode: LaunchMode.externalApplication,
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    m.data()['type'] == 'image'
+                                        ? Icons.image_rounded
+                                        : Icons.attach_file_rounded,
+                                    size: 18,
+                                    color: theme.colorScheme.primary,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      m.data()['type'] == 'image'
+                                          ? "Image (tap to open)"
+                                          : '${m.data()['fileName'] ?? 'File'} (tap to open)',
+                                      style: TextStyle(
+                                        color: theme.colorScheme.primary,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      tooltip: "Delete message",
+                      onPressed: () async {
+                        final n = await _Mod.deleteDmMessage(dmId, m);
+                        if (context.mounted) {
+                          _Mod.snack(context, "Deleted · $n file(s) removed from storage");
+                        }
+                      },
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
 // -------------------------------------------------------------------- Help
 class _HelpTab extends StatelessWidget {
   const _HelpTab();
@@ -330,7 +659,10 @@ class _HelpTab extends StatelessWidget {
                   trailing: PopupMenuButton<String>(
                     onSelected: (v) async {
                       if (v == 'delete') {
-                        await p.reference.delete();
+                        final n = await _Mod.deleteHelpPost(p.reference);
+                        if (context.mounted) {
+                          _Mod.snack(context, "Deleted · $n file(s) removed from storage");
+                        }
                       } else if (v == 'ban') {
                         await _Mod.ban(context, '${p.data()['uid'] ?? ''}',
                             '${p.data()['pseudo'] ?? ''}');
@@ -413,9 +745,9 @@ class _ReportsTab extends StatelessWidget {
                                     final reply = '${r.data()['replyId'] ?? ''}';
                                     final postRef = _Mod.db.collection('help_posts').doc(post);
                                     if (reply.isNotEmpty) {
-                                      await postRef.collection('replies').doc(reply).delete();
+                                      await _Mod.deleteHelpReply(postRef, reply);
                                     } else {
-                                      await postRef.delete();
+                                      await _Mod.deleteHelpPost(postRef);
                                     }
                                   } else {
                                     await _Mod.deleteMessage('${r.data()['messageId'] ?? ''}');

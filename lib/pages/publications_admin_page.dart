@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:item_rdc_admin/pages/home_page.dart'; // PdfViewer
 import 'package:item_rdc_admin/theme_manager.dart';
 import 'package:item_rdc_admin/util/sorting.dart';
+import 'package:item_rdc_admin/util/supabase_admin.dart';
 import 'package:item_rdc_admin/util/sub_folders.dart';
 import 'package:item_rdc_admin/widgets/app_ui.dart';
 import 'package:item_rdc_admin/widgets/image_import.dart';
@@ -190,7 +191,15 @@ class _PublicationsAdminPageState extends State<PublicationsAdminPage> {
         ],
       ),
     );
-    if (ok == true) await pub.reference.delete();
+    if (ok != true) return;
+    final d = pub.data();
+    final approved = '${d['status'] ?? 'pending'}' == 'approved';
+    await pub.reference.delete();
+    // Demande refusée / en attente : le fichier n'est plus utile -> libère Supabase.
+    if (!approved) {
+      final n = await SupabaseAdmin.deleteAll(['${d['fileUrl'] ?? ''}', '${d['coverUrl'] ?? ''}']);
+      if (mounted) _snack("Deleted · $n file(s) removed from storage");
+    }
   }
 
   Widget _statusChip(String status, String reason) {

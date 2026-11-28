@@ -640,6 +640,21 @@ class _MainPageState extends State<MainPage> {
           ),
           const SizedBox(height: 12),
           _navButton(
+            "Online",
+            "Users connected right now",
+            Icons.circle,
+            () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (BuildContext context) => const UsersInfoPage(initialOnline: true),
+                ),
+              );
+            },
+            primaryColor,
+          ),
+          const SizedBox(height: 12),
+          _navButton(
             "Chat",
             "Moderate the general discussion",
             Icons.forum_rounded,
